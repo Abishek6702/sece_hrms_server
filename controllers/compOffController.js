@@ -5,11 +5,47 @@ const LeaveBalance = require("../models/Leave/leaveBalance");
 const LeaveType = require("../models/Leave/leaveType");
 const getCurrentAcademicYear = require("../utils/getCurrentAcademicYear");
 
+const COMP_OFF_FACULTY_SELECT =
+  "salutation empId firstName lastName department designation";
+
+const parsePagination = (query = {}) => {
+  const hasPagination =
+    query.page !== undefined || query.limit !== undefined;
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 20));
+  return { hasPagination, page, limit, skip: (page - 1) * limit };
+};
+
+const formatCompOffPendingStep = (request) => {
+  const approvalHistory = Array.isArray(request.approvalHistory)
+    ? [...request.approvalHistory]
+    : [];
+
+  if (
+    request.status === "Pending" &&
+    request.currentApprovalLevel !== "completed"
+  ) {
+    approvalHistory.push({
+      role: request.currentApprovalLevel,
+      action: "Pending",
+      remarks: `Waiting for ${request.currentApprovalLevel} approval`,
+      actionDate: null,
+    });
+  }
+
+  return {
+    ...request,
+    approvalHistory,
+  };
+};
+
 exports.createCompOffRequest = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
+    const user = req.user;
 
-    const faculty = await Faculty.findById(user.facultyId);
+    const faculty = await Faculty.findById(user.facultyId)
+      .select("_id department reportingTo")
+      .lean();
 
     if (!faculty) {
       return res.status(404).json({
@@ -39,7 +75,9 @@ exports.createCompOffRequest = async (req, res) => {
     ) {
       const reportingUser = await User.findOne({
         facultyId: faculty.reportingTo.facultyId,
-      });
+      })
+        .select("role")
+        .lean();
       if (reportingUser?.role === "principal") {
         currentApprovalLevel = "principal";
       }
@@ -95,36 +133,42 @@ exports.createCompOffRequest = async (req, res) => {
 
 exports.getMyCompOffRequests = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
+    const filter = { facultyId: req.user.facultyId };
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
 
-    const requests = await CompOffRequest.find({
-      facultyId: user.facultyId,
-    }).sort({
-      createdAt: -1,
-    });
+    const baseQuery = CompOffRequest.find(filter)
+      .sort({ createdAt: -1 })
+      .lean();
 
-    const formattedRequests = requests.map((request) => {
-      const requestObj = request.toObject();
+    if (!hasPagination) {
+      const requests = await baseQuery;
+      const formattedRequests = requests.map(formatCompOffPendingStep);
+      return res.status(200).json({
+        success: true,
+        count: formattedRequests.length,
+        requests: formattedRequests,
+      });
+    }
 
-      if (
-        requestObj.status === "Pending" &&
-        requestObj.currentApprovalLevel !== "completed"
-      ) {
-        requestObj.approvalHistory.push({
-          role: requestObj.currentApprovalLevel,
-          action: "Pending",
-          remarks: `Waiting for ${requestObj.currentApprovalLevel} approval`,
-          actionDate: null,
-        });
-      }
-
-      return requestObj;
-    });
+    const [requests, totalCount] = await Promise.all([
+      baseQuery.skip(skip).limit(limit),
+      CompOffRequest.countDocuments(filter),
+    ]);
+    const formattedRequests = requests.map(formatCompOffPendingStep);
+    const totalPages = Math.ceil(totalCount / limit);
 
     res.status(200).json({
       success: true,
       count: formattedRequests.length,
       requests: formattedRequests,
+      pagination: {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
     });
   } catch (error) {
     res.status(500).json({
@@ -136,7 +180,8 @@ exports.getMyCompOffRequests = async (req, res) => {
 
 exports.getCompOffRequests = async (req, res) => {
   try {
-    const { department, currentApprovalLevel } = req.query;
+    const { department, currentApprovalLevel, status } = req.query;
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
 
     const filter = {};
 
@@ -144,40 +189,70 @@ exports.getCompOffRequests = async (req, res) => {
       filter.currentApprovalLevel = currentApprovalLevel;
     }
 
-    let requests = await CompOffRequest.find(filter)
-      .populate({
-        path: "facultyId",
-        match: department ? { department } : {},
-      })
-      .sort({ createdAt: -1 });
-
-    // Remove records where faculty didn't match department
-    if (department) {
-      requests = requests.filter((request) => request.facultyId);
+    if (status) {
+      filter.status = status;
     }
 
-    const formattedRequests = requests.map((request) => {
-      const requestObj = request.toObject();
-
-      if (
-        requestObj.status === "Pending" &&
-        requestObj.currentApprovalLevel !== "completed"
-      ) {
-        requestObj.approvalHistory.push({
-          role: requestObj.currentApprovalLevel,
-          action: "Pending",
-          remarks: `Waiting for ${requestObj.currentApprovalLevel} approval`,
-          actionDate: null,
+    if (department) {
+      const deptFaculties = await Faculty.find({ department })
+        .select("_id")
+        .lean();
+      if (deptFaculties.length === 0) {
+        return res.status(200).json({
+          success: true,
+          count: 0,
+          formattedRequests: [],
+          ...(hasPagination
+            ? {
+                pagination: {
+                  totalCount: 0,
+                  totalPages: 0,
+                  currentPage: page,
+                  limit,
+                  hasNextPage: false,
+                  hasPrevPage: false,
+                },
+              }
+            : {}),
         });
       }
+      filter.facultyId = { $in: deptFaculties.map((f) => f._id) };
+    }
 
-      return requestObj;
-    });
+    const baseQuery = CompOffRequest.find(filter)
+      .populate("facultyId", COMP_OFF_FACULTY_SELECT)
+      .sort({ createdAt: -1 })
+      .lean();
+
+    if (!hasPagination) {
+      const requests = await baseQuery;
+      const formattedRequests = requests.map(formatCompOffPendingStep);
+      return res.status(200).json({
+        success: true,
+        count: formattedRequests.length,
+        formattedRequests,
+      });
+    }
+
+    const [requests, totalCount] = await Promise.all([
+      baseQuery.skip(skip).limit(limit),
+      CompOffRequest.countDocuments(filter),
+    ]);
+    const formattedRequests = requests.map(formatCompOffPendingStep);
+    const totalPages = Math.ceil(totalCount / limit);
 
     res.status(200).json({
       success: true,
       count: formattedRequests.length,
       formattedRequests,
+      pagination: {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
     });
   } catch (error) {
     res.status(500).json({
@@ -190,8 +265,9 @@ exports.getCompOffRequests = async (req, res) => {
 exports.getCompOffRequestById = async (req, res) => {
   try {
     const request = await CompOffRequest.findById(req.params.id)
-      .populate("facultyId")
-      .populate("approvalHistory.approvedBy");
+      .populate("facultyId", COMP_OFF_FACULTY_SELECT)
+      .populate("approvalHistory.approvedBy", "firstName lastName role")
+      .lean();
 
     if (!request) {
       return res.status(404).json({
@@ -254,7 +330,9 @@ exports.approveCompOff = async (req, res) => {
     if (request.currentApprovalLevel === "principal" && role === "principal") {
       const compOffLeave = await LeaveType.findOne({
         leaveName: "Comp Off",
-      });
+      })
+        .select("_id")
+        .lean();
 
       if (!compOffLeave) {
         return res.status(404).json({
@@ -384,7 +462,9 @@ exports.rejectCompOff = async (req, res) => {
 
 exports.withdrawCompOff = async (req, res) => {
   try {
-    const request = await CompOffRequest.findById(req.params.id);
+    const request = await CompOffRequest.findById(req.params.id)
+      .select("facultyId status approvalStatus")
+      .lean();
 
     if (!request) {
       return res.status(404).json({
@@ -393,9 +473,7 @@ exports.withdrawCompOff = async (req, res) => {
       });
     }
 
-    const user = await User.findById(req.user.id);
-
-    if (request.facultyId.toString() !== user.facultyId.toString()) {
+    if (request.facultyId.toString() !== req.user.facultyId.toString()) {
       return res.status(403).json({
         success: false,
         message: "Not authorized",
@@ -417,7 +495,7 @@ exports.withdrawCompOff = async (req, res) => {
       });
     }
 
-    await CompOffRequest.findByIdAndDelete(request._id);
+    await CompOffRequest.deleteOne({ _id: request._id });
 
     res.status(200).json({
       success: true,
