@@ -15,7 +15,7 @@ const protect = require("../../middleware/protect");
 
 const router = express.Router();
 
-router.get("/", getLeaveBalances);
+router.get("/", protect, getLeaveBalances);
 
 router.get("/faculty-leave-report", protect, getFacultyLeaveReport);
 

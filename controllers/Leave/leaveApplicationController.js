@@ -10,6 +10,38 @@ const {
   reprocessFacultyDateRange,
 } = require("../../services/reprocessFacultyDateRange");
 
+const LEAVE_FACULTY_SELECT =
+  "salutation empId firstName lastName department designation";
+
+const parsePagination = (query = {}) => {
+  const hasPagination =
+    query.page !== undefined || query.limit !== undefined;
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 20));
+  return { hasPagination, page, limit, skip: (page - 1) * limit };
+};
+
+const appendPendingApprovalStep = (leaveObj) => {
+  const approvalHistory = Array.isArray(leaveObj.approvalHistory)
+    ? [...leaveObj.approvalHistory]
+    : [];
+  if (
+    leaveObj.status === "Pending" &&
+    leaveObj.currentApprovalLevel !== "completed"
+  ) {
+    approvalHistory.push({
+      role: leaveObj.currentApprovalLevel,
+      action: "Pending",
+      remarks: `Waiting for ${leaveObj.currentApprovalLevel} approval`,
+      actionDate: null,
+    });
+  }
+  return {
+    ...leaveObj,
+    approvalHistory,
+  };
+};
+
 exports.applyLeave = async (req, res) => {
   try {
     const { leaveTypeId, fromDate, toDate, leaveSession, reason } = req.body;
@@ -31,15 +63,20 @@ exports.applyLeave = async (req, res) => {
       });
     }
 
-    const faculty = await Faculty.findById(facultyId);
+    const [faculty, leaveType] = await Promise.all([
+      Faculty.findById(facultyId)
+        .select("doj employeeCategory department")
+        .lean(),
+      LeaveType.findById(leaveTypeId)
+        .select("leaveName sandwichRuleApplicable")
+        .lean(),
+    ]);
     if (!faculty) {
       return res.status(404).json({
         success: false,
         message: "Faculty not found",
       });
     }
-
-    const leaveType = await LeaveType.findById(leaveTypeId);
 
     if (!leaveType) {
       return res.status(404).json({
@@ -176,11 +213,29 @@ exports.applyLeave = async (req, res) => {
     }
     const academicYear = getCurrentAcademicYear();
 
-    const leaveBalance = await LeaveBalance.findOne({
-      facultyId: faculty._id,
-      leaveTypeId,
-      academicYear,
-    });
+    const [leaveBalance, overlappingLeave] = await Promise.all([
+      LeaveBalance.findOne({
+        facultyId: faculty._id,
+        leaveTypeId,
+        academicYear,
+      })
+        .select("remainingDays")
+        .lean(),
+      LeaveApplication.findOne({
+        facultyId: faculty._id,
+        status: {
+          $in: ["Pending", "Approved"],
+        },
+        fromDate: {
+          $lte: toDate,
+        },
+        toDate: {
+          $gte: fromDate,
+        },
+      })
+        .select("_id")
+        .lean(),
+    ]);
 
     if (!leaveBalance) {
       return res.status(400).json({
@@ -199,19 +254,6 @@ exports.applyLeave = async (req, res) => {
         message: "Insufficient leave balance",
       });
     }
-
-    const overlappingLeave = await LeaveApplication.findOne({
-      facultyId: faculty._id,
-      status: {
-        $in: ["Pending", "Approved"],
-      },
-      fromDate: {
-        $lte: toDate,
-      },
-      toDate: {
-        $gte: fromDate,
-      },
-    });
 
     if (overlappingLeave) {
       return res.status(400).json({
@@ -292,7 +334,8 @@ exports.applyLeave = async (req, res) => {
 
 exports.getLeaveApplications = async (req, res) => {
   try {
-    const { department, currentApprovalLevel } = req.query;
+    const { department, currentApprovalLevel, status } = req.query;
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
 
     const query = {};
 
@@ -300,56 +343,94 @@ exports.getLeaveApplications = async (req, res) => {
       query.currentApprovalLevel = currentApprovalLevel;
     }
 
-    // Handle single or multiple departments
-    let departmentMatch = {};
+    if (status) {
+      query.status = status;
+    }
 
+    // Handle single or multiple departments in MongoDB instead of post-fetch JS filtering
     if (department) {
       const departments = department
         .split(",")
         .map((d) => d.trim())
         .filter(Boolean);
 
-      departmentMatch = {
-        department: { $in: departments },
-      };
+      if (departments.length > 0) {
+        const matchingFaculties = await Faculty.find({
+          department: { $in: departments },
+        })
+          .select("_id")
+          .lean();
+
+        if (matchingFaculties.length === 0) {
+          return res.status(200).json({
+            success: true,
+            count: 0,
+            leaveApplications: [],
+            ...(hasPagination
+              ? {
+                  pagination: {
+                    totalCount: 0,
+                    totalPages: 0,
+                    currentPage: page,
+                    limit,
+                    hasNextPage: false,
+                    hasPrevPage: false,
+                  },
+                }
+              : {}),
+          });
+        }
+
+        query.facultyId = { $in: matchingFaculties.map((f) => f._id) };
+      }
     }
 
-    const leaveApplications = await LeaveApplication.find(query)
+    const baseQuery = LeaveApplication.find(query)
       .populate({
         path: "facultyId",
         select: "empId firstName lastName department designation salutation",
-        match: departmentMatch,
       })
       .populate({
         path: "leaveTypeId",
         select: "leaveName leaveCategory",
       })
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
+    if (!hasPagination) {
+      const leaveApplications = await baseQuery;
+      const filteredLeaves = leaveApplications
+        .filter((leave) => leave.facultyId !== null)
+        .map(appendPendingApprovalStep);
+
+      return res.status(200).json({
+        success: true,
+        count: filteredLeaves.length,
+        leaveApplications: filteredLeaves,
+      });
+    }
+
+    const [leaveApplications, totalCount] = await Promise.all([
+      baseQuery.skip(skip).limit(limit),
+      LeaveApplication.countDocuments(query),
+    ]);
     const filteredLeaves = leaveApplications
       .filter((leave) => leave.facultyId !== null)
-      .map((leave) => {
-        const leaveObj = leave.toObject();
-
-        if (
-          leaveObj.status === "Pending" &&
-          leaveObj.currentApprovalLevel !== "completed"
-        ) {
-          leaveObj.approvalHistory.push({
-            role: leaveObj.currentApprovalLevel,
-            action: "Pending",
-            remarks: `Waiting for ${leaveObj.currentApprovalLevel} approval`,
-            actionDate: null,
-          });
-        }
-
-        return leaveObj;
-      });
+      .map(appendPendingApprovalStep);
+    const totalPages = Math.ceil(totalCount / limit);
 
     res.status(200).json({
       success: true,
       count: filteredLeaves.length,
       leaveApplications: filteredLeaves,
+      pagination: {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
     });
   } catch (error) {
     res.status(500).json({
@@ -361,36 +442,43 @@ exports.getLeaveApplications = async (req, res) => {
 
 exports.getMyLeaveApplications = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
+    const filter = { facultyId: req.user.facultyId };
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
 
-    const leaveApplications = await LeaveApplication.find({
-      facultyId: user.facultyId,
-    })
+    const baseQuery = LeaveApplication.find(filter)
       .populate("leaveTypeId", "leaveName")
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
-    const formattedLeaves = leaveApplications.map((leave) => {
-      const leaveObj = leave.toObject();
+    if (!hasPagination) {
+      const leaveApplications = await baseQuery;
+      const formattedLeaves = leaveApplications.map(appendPendingApprovalStep);
+      return res.status(200).json({
+        success: true,
+        count: formattedLeaves.length,
+        leaveApplications: formattedLeaves,
+      });
+    }
 
-      if (
-        leaveObj.status === "Pending" &&
-        leaveObj.currentApprovalLevel !== "completed"
-      ) {
-        leaveObj.approvalHistory.push({
-          role: leaveObj.currentApprovalLevel,
-          action: "Pending",
-          remarks: `Waiting for ${leaveObj.currentApprovalLevel} approval`,
-          actionDate: null,
-        });
-      }
-
-      return leaveObj;
-    });
+    const [leaveApplications, totalCount] = await Promise.all([
+      baseQuery.skip(skip).limit(limit),
+      LeaveApplication.countDocuments(filter),
+    ]);
+    const formattedLeaves = leaveApplications.map(appendPendingApprovalStep);
+    const totalPages = Math.ceil(totalCount / limit);
 
     res.status(200).json({
       success: true,
       count: formattedLeaves.length,
       leaveApplications: formattedLeaves,
+      pagination: {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
     });
   } catch (error) {
     res.status(500).json({
@@ -403,8 +491,9 @@ exports.getMyLeaveApplications = async (req, res) => {
 exports.getLeaveApplicationById = async (req, res) => {
   try {
     const leaveApplication = await LeaveApplication.findById(req.params.id)
-      .populate("facultyId")
-      .populate("leaveTypeId");
+      .populate("facultyId", LEAVE_FACULTY_SELECT)
+      .populate("leaveTypeId", "leaveName leaveCategory")
+      .lean();
 
     if (!leaveApplication) {
       return res.status(404).json({
@@ -436,7 +525,7 @@ exports.cancelLeave = async (req, res) => {
       });
     }
 
-    const user = await User.findById(req.user.id);
+    const user = req.user;
 
     if (leaveApplication.facultyId.toString() !== user.facultyId.toString()) {
       return res.status(403).json({
@@ -502,7 +591,7 @@ exports.approveLeave = async (req, res) => {
       });
     }
 
-    const user = await User.findById(req.user.id);
+    const user = req.user;
 
     if (user.role !== leaveApplication.currentApprovalLevel) {
       return res.status(403).json({
@@ -645,7 +734,7 @@ exports.rejectLeave = async (req, res) => {
       });
     }
 
-    const user = await User.findById(req.user.id);
+    const user = req.user;
 
     if (user.role !== leaveApplication.currentApprovalLevel) {
       return res.status(403).json({
@@ -727,22 +816,31 @@ exports.bulkApproveLeave = async (req, res) => {
 
     const results = { approved: [], failed: [] };
     const commonRemark = remarks || "Approved";
+    const academicYear = getCurrentAcademicYear();
+
+    // Batch-fetch leaves and balances upfront to avoid N+1 reads inside the loop
+    const leaves = await LeaveApplication.find({ _id: { $in: leaveIds } }).populate("leaveTypeId");
+    const leaveMap = new Map(leaves.map((l) => [l._id.toString(), l]));
+
+    const facultyIds = [...new Set(leaves.map((l) => l.facultyId?.toString()).filter(Boolean))];
+    const balances = facultyIds.length
+      ? await LeaveBalance.find({ facultyId: { $in: facultyIds }, academicYear })
+      : [];
+    const balanceMap = new Map(
+      balances.map((b) => [`${b.facultyId.toString()}:${b.leaveTypeId.toString()}`, b]),
+    );
 
     for (const id of leaveIds) {
       try {
-        const leave = await LeaveApplication.findById(id).populate("leaveTypeId");
+        const leave = leaveMap.get(String(id));
         if (!leave) throw new Error("Leave not found");
         if (leave.status !== "Pending") throw new Error("Leave not pending");
         if (leave.currentApprovalLevel !== "principal")
           throw new Error("Leave not at principal approval level");
 
-        // Principal final approval logic (same as in approveLeave)
-        const academicYear = getCurrentAcademicYear();
-        const leaveBalance = await LeaveBalance.findOne({
-          facultyId: leave.facultyId,
-          leaveTypeId: leave.leaveTypeId._id,
-          academicYear,
-        });
+        const leaveBalance = balanceMap.get(
+          `${leave.facultyId.toString()}:${leave.leaveTypeId._id.toString()}`,
+        );
         if (!leaveBalance) throw new Error("Leave balance not found");
 
         if (
@@ -889,18 +987,44 @@ exports.revokeHodApproval = async (req, res) => {
 exports.getFacultyLeaveApplications = async (req, res) => {
   try {
     const facultyId = req.params.id;
-
-    const leaveApplications = await LeaveApplication.find({
+    const filter = {
       facultyId,
       status: { $in: ["Approved", "Rejected"] },
-    })
+    };
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+
+    const baseQuery = LeaveApplication.find(filter)
       .populate("leaveTypeId", "leaveName")
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
+
+    if (!hasPagination) {
+      const leaveApplications = await baseQuery;
+      return res.status(200).json({
+        success: true,
+        count: leaveApplications.length,
+        leaveApplications,
+      });
+    }
+
+    const [leaveApplications, totalCount] = await Promise.all([
+      baseQuery.skip(skip).limit(limit),
+      LeaveApplication.countDocuments(filter),
+    ]);
+    const totalPages = Math.ceil(totalCount / limit);
 
     res.status(200).json({
       success: true,
       count: leaveApplications.length,
       leaveApplications,
+      pagination: {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
     });
   } catch (error) {
     res.status(500).json({

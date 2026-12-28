@@ -27,7 +27,7 @@ router.get("/:id", protect, getLeaveApplicationById);
 
 router.get("/", protect, getLeaveApplications);
 
-router.get("/faculty/:id", getFacultyLeaveApplications);
+router.get("/faculty/:id", protect, getFacultyLeaveApplications);
 
 router.patch("/:id/cancel", protect, cancelLeave);
 

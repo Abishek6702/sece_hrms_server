@@ -1,20 +1,63 @@
 const LeaveBalance = require("../../models/Leave/leaveBalance");
 const Faculty = require("../../models/Faculty");
 const User = require("../../models/User");
+const LeaveType = require("../../models/Leave/leaveType");
 const resetLeaveBalances = require("../../services/resetLeaveBalances");
 const resetSemesterLeaveBalances = require("../../services/resetSemesterLeaveBalances");
 
+const BALANCE_FACULTY_SELECT =
+  "salutation empId firstName lastName department designation";
+const BALANCE_LEAVE_TYPE_SELECT = "leaveName leaveCategory";
+
+const parsePagination = (query = {}) => {
+  const hasPagination =
+    query.page !== undefined || query.limit !== undefined;
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 20));
+  return { hasPagination, page, limit, skip: (page - 1) * limit };
+};
+
 exports.getLeaveBalances = async (req, res) => {
   try {
-    const balances = await LeaveBalance.find()
-      .populate("facultyId")
-      .populate("leaveTypeId")
-      .sort({ createdAt: -1 });
+    const { academicYear, facultyId } = req.query;
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+    const filter = {};
+    if (academicYear) filter.academicYear = academicYear;
+    if (facultyId) filter.facultyId = facultyId;
+
+    const baseQuery = LeaveBalance.find(filter)
+      .populate("facultyId", BALANCE_FACULTY_SELECT)
+      .populate("leaveTypeId", BALANCE_LEAVE_TYPE_SELECT)
+      .sort({ createdAt: -1 })
+      .lean();
+
+    if (!hasPagination) {
+      const balances = await baseQuery;
+      return res.status(200).json({
+        success: true,
+        count: balances.length,
+        balances,
+      });
+    }
+
+    const [balances, totalCount] = await Promise.all([
+      baseQuery.skip(skip).limit(limit),
+      LeaveBalance.countDocuments(filter),
+    ]);
+    const totalPages = Math.ceil(totalCount / limit);
 
     res.status(200).json({
       success: true,
       count: balances.length,
       balances,
+      pagination: {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
     });
   } catch (error) {
     res.status(500).json({
@@ -27,13 +70,16 @@ exports.getLeaveBalances = async (req, res) => {
 exports.getFacultyLeaveBalances = async (req, res) => {
   try {
     const { facultyId } = req.params;
+    const filter = { facultyId };
+    if (req.query.academicYear) {
+      filter.academicYear = req.query.academicYear;
+    }
 
-    const balances = await LeaveBalance.find({
-      facultyId,
-    })
-      .populate("facultyId")
-      .populate("leaveTypeId")
-      .sort({ createdAt: -1 });
+    const balances = await LeaveBalance.find(filter)
+      .populate("facultyId", BALANCE_FACULTY_SELECT)
+      .populate("leaveTypeId", BALANCE_LEAVE_TYPE_SELECT)
+      .sort({ createdAt: -1 })
+      .lean();
 
     res.status(200).json({
       success: true,
@@ -50,9 +96,7 @@ exports.getFacultyLeaveBalances = async (req, res) => {
 
 exports.getMyLeaveBalances = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
-
-    if (!user || !user.facultyId) {
+    if (!req.user || !req.user.facultyId) {
       return res.status(404).json({
         success: false,
         message: "Faculty not found",
@@ -60,11 +104,12 @@ exports.getMyLeaveBalances = async (req, res) => {
     }
 
     const balances = await LeaveBalance.find({
-      facultyId: user.facultyId,
+      facultyId: req.user.facultyId,
     })
-      .populate("facultyId")
-      .populate("leaveTypeId")
-      .sort({ createdAt: -1 });
+      .populate("facultyId", BALANCE_FACULTY_SELECT)
+      .populate("leaveTypeId", BALANCE_LEAVE_TYPE_SELECT)
+      .sort({ createdAt: -1 })
+      .lean();
 
     res.status(200).json({
       success: true,
@@ -113,9 +158,7 @@ exports.resetSemester = async (req, res) => {
 
 exports.getMyLeaveDashboard = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
-
-    if (!user || !user.facultyId) {
+    if (!req.user || !req.user.facultyId) {
       return res.status(404).json({
         success: false,
         message: "Faculty not found",
@@ -123,8 +166,11 @@ exports.getMyLeaveDashboard = async (req, res) => {
     }
 
     const balances = await LeaveBalance.find({
-      facultyId: user.facultyId,
-    }).populate("leaveTypeId", "leaveName");
+      facultyId: req.user.facultyId,
+    })
+      .select("leaveTypeId remainingDays usedDays")
+      .populate("leaveTypeId", "leaveName")
+      .lean();
 
     const leaveBalances = balances.map((balance) => ({
       leaveType: balance.leaveTypeId?.leaveName,
@@ -219,14 +265,32 @@ exports.updateLeaveBalance = async (req, res) => {
 exports.getFacultyLeaveReport = async (req, res) => {
   try {
     const { academicYear } = req.query;
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+
+    // Pre-query LOP & Casual Leave IDs so MongoDB only scans matching leaveTypeIds
+    const targetLeaveTypes = await LeaveType.find({
+      leaveName: { $in: ["LOP", "Casual Leave"] },
+    })
+      .select("_id")
+      .lean();
+    const targetLeaveTypeIds = targetLeaveTypes.map((lt) => lt._id);
+
+    if (targetLeaveTypeIds.length === 0) {
+      return res.status(200).json({
+        success: true,
+        count: 0,
+        report: [],
+      });
+    }
 
     // Build leave-balance query filter
-    const balanceFilter = {};
+    const balanceFilter = {
+      leaveTypeId: { $in: targetLeaveTypeIds },
+    };
     if (academicYear) {
       balanceFilter.academicYear = academicYear;
     }
 
-    // Fetch all leave balances that belong to LOP & Casual Leave leave types
     const balances = await LeaveBalance.find(balanceFilter)
       .populate({
         path: "facultyId",
@@ -236,11 +300,10 @@ exports.getFacultyLeaveReport = async (req, res) => {
       .populate({
         path: "leaveTypeId",
         select: "leaveName",
-        match: { leaveName: { $in: ["LOP", "Casual Leave"] } },
       })
       .lean();
 
-    // Filter out records where either populate returned null (not matching)
+    // Filter out records where facultyId was inactive/null
     const filtered = balances.filter((b) => b.facultyId && b.leaveTypeId);
 
     // Group by faculty
@@ -266,13 +329,31 @@ exports.getFacultyLeaveReport = async (req, res) => {
       });
     }
 
-    const report = Object.values(reportMap);
+    const allReport = Object.values(reportMap);
+    const totalCount = allReport.length;
+    const report = hasPagination
+      ? allReport.slice(skip, skip + limit)
+      : allReport;
 
-    return res.status(200).json({
+    const responsePayload = {
       success: true,
       count: report.length,
       report,
-    });
+    };
+
+    if (hasPagination) {
+      const totalPages = Math.ceil(totalCount / limit);
+      responsePayload.pagination = {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      };
+    }
+
+    return res.status(200).json(responsePayload);
   } catch (error) {
     return res.status(500).json({
       success: false,
