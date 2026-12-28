@@ -23,7 +23,9 @@ const protect = async (req, res, next) => {
       });
     }
 
-    const user = await User.findById(decoded.id).select("-password");
+    const user = await User.findById(decoded.id)
+      .select("_id firstName lastName email phone empId role department facultyId hasAccess isFirstTimeLogin")
+      .lean();
 
     if (!user) {
       return res.status(401).json({
@@ -32,6 +34,8 @@ const protect = async (req, res, next) => {
       });
     }
 
+    // Preserve Mongoose virtual `id` getter for controllers using `req.user.id`
+    user.id = user._id.toString();
     req.user = user;
 
     next();

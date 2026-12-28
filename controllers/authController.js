@@ -65,7 +65,9 @@ exports.login = async (req, res) => {
   const { email, password, deviceId } = req.body;
 
   try {
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email })
+      .select("_id email password role hasAccess")
+      .lean();
 
     // ❌ USER NOT FOUND
     if (!user) {
@@ -98,11 +100,12 @@ exports.login = async (req, res) => {
     }
 
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const loginOtpExpiry = new Date(Date.now() + 5 * 60 * 1000);
 
-    user.loginOtp = otp;
-    user.loginOtpExpiry = new Date(Date.now() + 5 * 60 * 1000);
-
-    await user.save();
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { loginOtp: otp, loginOtpExpiry } },
+    );
 
     await sendMail(
       user.email,
@@ -127,7 +130,11 @@ exports.verifyLoginOtp = async (req, res) => {
   try {
     const { email, otp } = req.body;
 
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email })
+      .select(
+        "_id firstName lastName email phone department role isFirstTimeLogin facultyId hasAccess loginOtp loginOtpExpiry",
+      )
+      .lean();
 
     if (!user) {
       return res.status(404).json({
@@ -144,10 +151,11 @@ exports.verifyLoginOtp = async (req, res) => {
         message: "Invalid or expired OTP",
       });
     }
-    user.loginOtp = undefined;
-    user.loginOtpExpiry = undefined;
 
-    await user.save();
+    await User.updateOne(
+      { _id: user._id },
+      { $unset: { loginOtp: 1, loginOtpExpiry: 1 } },
+    );
 
     res.json({
       _id: user._id,
@@ -172,15 +180,19 @@ exports.verifyLoginOtp = async (req, res) => {
 exports.forgotPassword = async (req, res) => {
   try {
     const { email } = req.body;
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email })
+      .select("_id firstName lastName email")
+      .lean();
     if (!user)
       return res.status(404).json({ message: "User not found for this email" });
 
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const resetOtpExpiry = Date.now() + 10 * 60 * 1000;
 
-    user.resetOtp = otp;
-    user.resetOtpExpiry = Date.now() + 10 * 60 * 1000;
-    await user.save();
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { resetOtp: otp, resetOtpExpiry } },
+    );
 
     const htmlContent = renderTemplate("forgotPassword", {
       name: `${user.firstName} ${user.lastName}`,
@@ -200,7 +212,9 @@ exports.forgotPassword = async (req, res) => {
 exports.resetPassword = async (req, res) => {
   try {
     const { email, otp, newPassword } = req.body;
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email })
+      .select("_id resetOtp resetOtpExpiry")
+      .lean();
     if (!user)
       return res.status(404).json({ message: "User not found for this email" });
     if (
@@ -211,11 +225,16 @@ exports.resetPassword = async (req, res) => {
       return res.status(404).json({ message: "Invalid or expired otp" });
     }
     const salt = await bcrypt.genSalt(10);
-    user.password = await bcrypt.hash(newPassword, salt);
-    user.resetOtp = undefined;
-    user.resetOtpExpiry = undefined;
+    const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-    await user.save();
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: { password: hashedPassword },
+        $unset: { resetOtp: 1, resetOtpExpiry: 1 },
+      },
+    );
+
     res.json({ message: "Password changed sucessfully" });
   } catch (error) {
     res.status(500).json({ message: error.mesaage });
@@ -225,14 +244,18 @@ exports.resetPassword = async (req, res) => {
 exports.changePassword = async (req, res) => {
   try {
     const { email, newPassword } = req.body;
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email }).select("_id").lean();
     if (!user) {
       return res.status(404).json({ message: "User not found for this email" });
     }
     const salt = await bcrypt.genSalt(10);
-    user.password = await bcrypt.hash(newPassword, salt);
+    const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-    await user.save();
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { password: hashedPassword } },
+    );
+
     res.json({ mesaage: "Password changed sucessfully" });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -245,10 +268,12 @@ exports.getProfile = async (req, res) => {
       .select("-password")
       .populate({
         path: "facultyId",
+        select: "-documents -identityDetails -bankDetails",
         populate: {
           path: "shiftId",
         },
-      });
+      })
+      .lean();
 
     if (!user) {
       return res.status(404).json({ message: "User not found" });
@@ -262,17 +287,16 @@ exports.getProfile = async (req, res) => {
 
 exports.firstLoginComplete = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
+    const result = await User.updateOne(
+      { _id: req.user.id },
+      { $set: { isFirstTimeLogin: false } },
+    );
 
-    if (!user) {
+    if (result.matchedCount === 0) {
       return res.status(404).json({
         message: "User not found",
       });
     }
-
-    user.isFirstTimeLogin = false;
-
-    await user.save();
 
     res.status(200).json({
       message: "First login completed",
@@ -298,7 +322,9 @@ exports.createUser = async (req, res) => {
 
     const existingUser = await User.findOne({
       email: email.toLowerCase(),
-    });
+    })
+      .select("_id")
+      .lean();
 
     if (existingUser) {
       return res.status(400).json({
@@ -347,7 +373,9 @@ exports.verifyPassword = async (req, res) => {
   try {
     const { password } = req.body;
 
-    const user = await User.findById(req.user.id);
+    const user = await User.findById(req.user.id)
+      .select("password")
+      .lean();
 
     if (!user) {
       return res.status(404).json({
