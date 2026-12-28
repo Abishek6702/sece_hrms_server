@@ -145,9 +145,11 @@ exports.addHoliday = async (req, res) => {
 
 exports.getHolidays = async (req, res) => {
   try {
-    const holidays = await Holiday.find().sort({
-      holidayDate: 1,
-    });
+    const holidays = await Holiday.find()
+      .sort({
+        holidayDate: 1,
+      })
+      .lean();
 
     res.status(200).json(holidays);
   } catch (error) {
@@ -159,7 +161,7 @@ exports.getHolidays = async (req, res) => {
 
 exports.getHolidayById = async (req, res) => {
   try {
-    const holiday = await Holiday.findById(req.params.id);
+    const holiday = await Holiday.findById(req.params.id).lean();
 
     if (!holiday) {
       return res.status(404).json({
@@ -237,7 +239,9 @@ exports.getEmployeeHolidays = async (req, res) => {
         $lte: endDate,
       },
       applicableEmployeeCategories: employeeCategory,
-    }).sort({ holidayDate: 1 });
+    })
+      .sort({ holidayDate: 1 })
+      .lean();
 
     res.status(200).json({
       success: true,

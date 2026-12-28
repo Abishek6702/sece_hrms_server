@@ -20,9 +20,11 @@ exports.createShift = async (req, res) => {
 // GET ALL
 exports.getShifts = async (req, res) => {
   try {
-    const shifts = await Shift.find().sort({
-      createdAt: -1,
-    });
+    const shifts = await Shift.find()
+      .sort({
+        createdAt: -1,
+      })
+      .lean();
 
     res.status(200).json({
       success: true,
@@ -39,7 +41,7 @@ exports.getShifts = async (req, res) => {
 // GET ONE
 exports.getShiftById = async (req, res) => {
   try {
-    const shift = await Shift.findById(req.params.id);
+    const shift = await Shift.findById(req.params.id).lean();
 
     if (!shift) {
       return res.status(404).json({

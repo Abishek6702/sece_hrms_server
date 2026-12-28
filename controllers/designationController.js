@@ -20,9 +20,11 @@ exports.createDesignation = async (req, res) => {
 // GET ALL
 exports.getDesignations = async (req, res) => {
   try {
-    const designations = await Designation.find().sort({
-      createdAt: -1,
-    });
+    const designations = await Designation.find()
+      .sort({
+        createdAt: -1,
+      })
+      .lean();
 
     res.status(200).json({
       success: true,
@@ -39,7 +41,7 @@ exports.getDesignations = async (req, res) => {
 // GET ONE
 exports.getDesignationById = async (req, res) => {
   try {
-    const designation = await Designation.findById(req.params.id);
+    const designation = await Designation.findById(req.params.id).lean();
 
     if (!designation) {
       return res.status(404).json({

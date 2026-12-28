@@ -20,9 +20,11 @@ exports.createDepartment = async (req, res) => {
 // GET ALL
 exports.getDepartments = async (req, res) => {
   try {
-    const departments = await Department.find().sort({
-      createdAt: -1,
-    });
+    const departments = await Department.find()
+      .sort({
+        createdAt: -1,
+      })
+      .lean();
 
     res.status(200).json({
       success: true,
@@ -39,7 +41,7 @@ exports.getDepartments = async (req, res) => {
 // GET ONE
 exports.getDepartmentById = async (req, res) => {
   try {
-    const department = await Department.findById(req.params.id);
+    const department = await Department.findById(req.params.id).lean();
 
     if (!department) {
       return res.status(404).json({
