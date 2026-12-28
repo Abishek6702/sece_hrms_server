@@ -19,6 +19,10 @@ const auditLogger = (req, res, next) => {
         console.warn(
           `[SLOW API] ${req.method} ${req.originalUrl} ${res.statusCode} - ${responseTime}ms`,
         );
+      } else {
+        console.log(
+          `${req.method} ${req.originalUrl} ${res.statusCode} - ${responseTime}ms`,
+        );
       }
 
       // Skip DB audit writes on read-only GET/HEAD requests to reduce write IOPS
