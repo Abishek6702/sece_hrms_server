@@ -1,5 +1,16 @@
 const express = require("express");
 const router = express.Router();
+const protect = require("../middleware/protect");
+
+const adminOnly = (req, res, next) => {
+  if (req.user?.role !== "admin") {
+    return res.status(403).json({
+      success: false,
+      message: "Access denied. Admin only.",
+    });
+  }
+  next();
+};
 
 const AttendanceSync = require("../models/attendanceSync");
 
@@ -13,7 +24,7 @@ function getCurrentESSLTable() {
   return `DeviceLogs_${now.getMonth() + 1}_${now.getFullYear()}`;
 }
 
-router.get("/test-essl", async (req, res) => {
+router.get("/test-essl", protect, adminOnly, async (req, res) => {
   try {
     await sql.connect(config);
 
@@ -40,7 +51,7 @@ router.get("/test-essl", async (req, res) => {
   }
 });
 
-router.get("/sync", async (req, res) => {
+router.get("/sync", protect, adminOnly, async (req, res) => {
   try {
     const result = await syncAttendance();
 
@@ -55,7 +66,7 @@ router.get("/sync", async (req, res) => {
   }
 });
 
-router.get("/init-sync", async (req, res) => {
+router.get("/init-sync", protect, adminOnly, async (req, res) => {
   try {
     const existing = await AttendanceSync.findOne();
 

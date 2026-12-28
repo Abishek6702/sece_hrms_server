@@ -5,6 +5,14 @@ const Faculty = require("../models/Faculty");
 const Holiday = require("../models/holiday");
 const LeaveApplication = require("../models/Leave/leaveApplication");
 
+const parsePagination = (query = {}) => {
+  const hasPagination =
+    query.page !== undefined || query.limit !== undefined;
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 20));
+  return { hasPagination, page, limit, skip: (page - 1) * limit };
+};
+
 exports.getAttendanceMuster = async (req, res) => {
   try {
     const month = Number(req.query.month);
@@ -73,27 +81,51 @@ exports.getAttendanceMuster = async (req, res) => {
       ];
     }
 
-    const faculties = await Faculty.find(facultyFilter).select(
-      "empId firstName middleName lastName designation department employeeCategory",
-    );
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+
+    const facultyQuery = Faculty.find(facultyFilter)
+      .select(
+        "empId firstName middleName lastName designation department employeeCategory",
+      )
+      .lean();
+
+    let faculties;
+    let totalCount = 0;
+
+    if (hasPagination) {
+      [faculties, totalCount] = await Promise.all([
+        facultyQuery.skip(skip).limit(limit),
+        Faculty.countDocuments(facultyFilter),
+      ]);
+    } else {
+      faculties = await facultyQuery;
+      totalCount = faculties.length;
+    }
 
     const facultyIds = faculties.map((faculty) => faculty._id);
 
-    const attendances = await Attendance.find({
-      facultyId: { $in: facultyIds },
-      attendanceDate: {
-        $gte: startDate,
-        $lte: endDate,
-      },
-    });
-
-    const holidays = await Holiday.find({
-      isActive: true,
-      holidayDate: {
-        $gte: startDate,
-        $lte: endDate,
-      },
-    }).select("holidayDate applicableEmployeeCategories");
+    const [attendances, holidays] = await Promise.all([
+      facultyIds.length
+        ? Attendance.find({
+            facultyId: { $in: facultyIds },
+            attendanceDate: {
+              $gte: startDate,
+              $lte: endDate,
+            },
+          })
+            .select("facultyId attendanceDate status")
+            .lean()
+        : Promise.resolve([]),
+      Holiday.find({
+        isActive: true,
+        holidayDate: {
+          $gte: startDate,
+          $lte: endDate,
+        },
+      })
+        .select("holidayDate applicableEmployeeCategories")
+        .lean(),
+    ]);
 
     const attendanceMap = {};
 
@@ -197,13 +229,27 @@ exports.getAttendanceMuster = async (req, res) => {
       };
     });
 
-    return res.status(200).json({
+    const responsePayload = {
       success: true,
       month,
       year,
       daysInMonth,
       employees,
-    });
+    };
+
+    if (hasPagination) {
+      const totalPages = Math.ceil(totalCount / limit);
+      responsePayload.pagination = {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      };
+    }
+
+    return res.status(200).json(responsePayload);
   } catch (error) {
     console.error(error);
 
@@ -280,35 +326,64 @@ exports.getAttendanceMusterV1 = async (req, res) => {
       ];
     }
 
-    const faculties = await Faculty.find(facultyFilter).select(
-      "empId firstName middleName lastName designation department employeeCategory punchId",
-    );
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+
+    const facultyQuery = Faculty.find(facultyFilter)
+      .select(
+        "empId firstName middleName lastName designation department employeeCategory punchId",
+      )
+      .lean();
+
+    let faculties;
+    let totalCount = 0;
+
+    if (hasPagination) {
+      [faculties, totalCount] = await Promise.all([
+        facultyQuery.skip(skip).limit(limit),
+        Faculty.countDocuments(facultyFilter),
+      ]);
+    } else {
+      faculties = await facultyQuery;
+      totalCount = faculties.length;
+    }
 
     const facultyIds = faculties.map((faculty) => faculty._id);
 
-    const attendances = await Attendance.find({
-      facultyId: { $in: facultyIds },
-      attendanceDate: {
-        $gte: startDate,
-        $lte: endDate,
-      },
-    });
-
-    const holidays = await Holiday.find({
-      isActive: true,
-      holidayDate: {
-        $gte: startDate,
-        $lte: endDate,
-      },
-    }).select("holidayDate applicableEmployeeCategories");
-
-    // Fetch approved leave applications covering this muster period
-    const approvedLeaves = await LeaveApplication.find({
-      facultyId: { $in: facultyIds },
-      status: "Approved",
-      fromDate: { $lte: endDate },
-      toDate: { $gte: startDate },
-    }).populate("leaveTypeId", "leaveName leaveCategory");
+    const [attendances, holidays, approvedLeaves] = await Promise.all([
+      facultyIds.length
+        ? Attendance.find({
+            facultyId: { $in: facultyIds },
+            attendanceDate: {
+              $gte: startDate,
+              $lte: endDate,
+            },
+          })
+            .select(
+              "facultyId attendanceDate status isOverridden overrideStatus regularization regularizationStatus session1 session2",
+            )
+            .lean()
+        : Promise.resolve([]),
+      Holiday.find({
+        isActive: true,
+        holidayDate: {
+          $gte: startDate,
+          $lte: endDate,
+        },
+      })
+        .select("holidayDate applicableEmployeeCategories")
+        .lean(),
+      facultyIds.length
+        ? LeaveApplication.find({
+            facultyId: { $in: facultyIds },
+            status: "Approved",
+            fromDate: { $lte: endDate },
+            toDate: { $gte: startDate },
+          })
+            .select("facultyId leaveTypeId fromDate toDate")
+            .populate("leaveTypeId", "leaveName leaveCategory")
+            .lean()
+        : Promise.resolve([]),
+    ]);
 
     // Map: "facultyId" -> array of { fromDate, toDate, abbr }
     const leaveAppMap = {};
@@ -561,13 +636,27 @@ exports.getAttendanceMusterV1 = async (req, res) => {
     for (let day = 1; day <= 25; day++) {
       musterDays.push(day);
     }
-    return res.status(200).json({
+    const responsePayload = {
       success: true,
       month,
       year,
       musterDays,
       employees,
-    });
+    };
+
+    if (hasPagination) {
+      const totalPages = Math.ceil(totalCount / limit);
+      responsePayload.pagination = {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      };
+    }
+
+    return res.status(200).json(responsePayload);
   } catch (error) {
     console.error(error);
 
@@ -612,10 +701,10 @@ exports.getFacultyAttendanceHistory = async (req, res) => {
       });
     }
 
-    const faculty = await Faculty.findById(facultyId).populate(
-      "shiftId",
-      "shiftName workingMinutes"
-    );
+    const faculty = await Faculty.findById(facultyId)
+      .select("employeeCategory shiftId")
+      .populate("shiftId", "shiftName workingMinutes")
+      .lean();
 
     if (!faculty) {
       return res.status(404).json({
@@ -644,23 +733,64 @@ exports.getFacultyAttendanceHistory = async (req, res) => {
       });
     }
 
-    const records = [];
+    const rangeEnd = new Date(endDate);
+    rangeEnd.setDate(rangeEnd.getDate() + 1);
 
+    const toLocalDateKey = (d) => {
+      const dt = new Date(d);
+      return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    };
+
+    const [attendances, holidays] = await Promise.all([
+      Attendance.find({
+        facultyId,
+        attendanceDate: {
+          $gte: startDate,
+          $lt: rangeEnd,
+        },
+      })
+        .select("attendanceDate inTime outTime workingMinutes status regularizationStatus")
+        .lean(),
+      Holiday.find({
+        isActive: true,
+        applicableEmployeeCategories: faculty.employeeCategory,
+        holidayDate: {
+          $gte: startDate,
+          $lt: rangeEnd,
+        },
+      })
+        .select("holidayDate holidayName")
+        .lean(),
+    ]);
+
+    const attendanceByDay = new Map();
+    for (const att of attendances) {
+      const key = toLocalDateKey(att.attendanceDate);
+      if (!attendanceByDay.has(key)) attendanceByDay.set(key, att);
+    }
+
+    const holidayByDay = new Map();
+    for (const hol of holidays) {
+      const key = toLocalDateKey(hol.holidayDate);
+      if (!holidayByDay.has(key)) holidayByDay.set(key, hol);
+    }
+
+    const shiftObj = faculty.shiftId
+      ? {
+          shiftId: faculty.shiftId._id,
+          shiftName: faculty.shiftId.shiftName,
+          workingMinutes: faculty.shiftId.workingMinutes,
+        }
+      : null;
+
+    const records = [];
     let current = new Date(startDate);
 
     while (current <= endDate) {
       const date = new Date(current);
+      const dayKey = toLocalDateKey(date);
 
-      const nextDate = new Date(date);
-      nextDate.setDate(nextDate.getDate() + 1);
-
-      const attendance = await Attendance.findOne({
-        facultyId,
-        attendanceDate: {
-          $gte: date,
-          $lt: nextDate,
-        },
-      }).lean();
+      const attendance = attendanceByDay.get(dayKey);
 
       if (attendance) {
         records.push({
@@ -672,27 +802,14 @@ exports.getFacultyAttendanceHistory = async (req, res) => {
           workingHours: attendance.workingMinutes,
           status: attendance.status,
           regularizationStatus: attendance.regularizationStatus,
-          shift: faculty.shiftId
-            ? {
-                shiftId: faculty.shiftId._id,
-                shiftName: faculty.shiftId.shiftName,
-                workingMinutes: faculty.shiftId.workingMinutes,
-              }
-            : null,
+          shift: shiftObj,
         });
 
         current.setDate(current.getDate() + 1);
         continue;
       }
 
-      const holiday = await Holiday.findOne({
-        isActive: true,
-        applicableEmployeeCategories: faculty.employeeCategory,
-        holidayDate: {
-          $gte: date,
-          $lt: nextDate,
-        },
-      }).lean();
+      const holiday = holidayByDay.get(dayKey);
 
       if (holiday) {
         records.push({
@@ -745,11 +862,31 @@ exports.getFacultyAttendanceHistory = async (req, res) => {
       );
     }
 
-    return res.status(200).json({
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+    const totalCount = filteredRecords.length;
+    const paginatedRecords = hasPagination
+      ? filteredRecords.slice(skip, skip + limit)
+      : filteredRecords;
+
+    const responsePayload = {
       success: true,
-      totalRecords: filteredRecords.length,
-      records: filteredRecords,
-    });
+      totalRecords: totalCount,
+      records: paginatedRecords,
+    };
+
+    if (hasPagination) {
+      const totalPages = Math.ceil(totalCount / limit);
+      responsePayload.pagination = {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      };
+    }
+
+    return res.status(200).json(responsePayload);
   } catch (error) {
     console.error(error);
 
@@ -796,7 +933,10 @@ exports.getAttendanceWeekSummary = async (req, res) => {
         $gte: monday,
         $lte: sunday,
       },
-    }).sort({ attendanceDate: 1 });
+    })
+      .select("attendanceDate inTime outTime status")
+      .sort({ attendanceDate: 1 })
+      .lean();
 
     const attendanceMap = {};
 
@@ -882,23 +1022,33 @@ exports.getMyAttendanceSummary = async (req, res) => {
     const endDate = new Date(Date.UTC(year, month, 0, 23, 59, 59));
     endDate.setMinutes(endDate.getMinutes() - 330);
     const totalDays = new Date(Date.UTC(year, month, 0)).getUTCDate();
-    const faculty = await Faculty.findById(facultyId);
+    const faculty = await Faculty.findById(facultyId)
+      .select("employeeCategory")
+      .lean();
 
-    const holidays = await Holiday.countDocuments({
-      isActive: true,
-      applicableEmployeeCategories: faculty.employeeCategory,
-      holidayDate: {
-        $gte: startDate,
-        $lte: endDate,
-      },
-    });
-    const attendances = await Attendance.find({
-      facultyId,
-      attendanceDate: {
-        $gte: startDate,
-        $lte: endDate,
-      },
-    });
+    const [holidayDocs, attendances] = await Promise.all([
+      Holiday.find({
+        isActive: true,
+        applicableEmployeeCategories: faculty.employeeCategory,
+        holidayDate: {
+          $gte: startDate,
+          $lte: endDate,
+        },
+      })
+        .select("holidayDate")
+        .lean(),
+      Attendance.find({
+        facultyId,
+        attendanceDate: {
+          $gte: startDate,
+          $lte: endDate,
+        },
+      })
+        .select("status")
+        .lean(),
+    ]);
+
+    const holidays = holidayDocs.length;
 
     let presentDays = 0;
     let absentDays = 0;
@@ -941,14 +1091,9 @@ exports.getMyAttendanceSummary = async (req, res) => {
     if (today.getUTCFullYear() === year && today.getUTCMonth() + 1 === month) {
       const daysPassed = today.getUTCDate();
 
-      const holidaysTillDate = await Holiday.countDocuments({
-        isActive: true,
-        applicableEmployeeCategories: faculty.employeeCategory,
-        holidayDate: {
-          $gte: startDate,
-          $lte: today,
-        },
-      });
+      const holidaysTillDate = holidayDocs.filter(
+        (h) => h.holidayDate >= startDate && h.holidayDate <= today,
+      ).length;
 
       workingDaysTillDate = daysPassed - holidaysTillDate;
     }
@@ -994,15 +1139,40 @@ exports.getMonthlyLateMinutes = async (req, res) => {
     const endDate = new Date(year, month - 1, 25);
     endDate.setHours(23, 59, 59, 999);
 
-    const faculties = await Faculty.find({ isActive: true }).populate("shiftId").lean();
-    
-    const attendances = await Attendance.find({
-      attendanceDate: {
-        $gte: startDate,
-        $lte: endDate,
-      },
-      inTime: { $ne: null }
-    }).lean();
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+
+    const facultyQuery = Faculty.find({ isActive: true })
+      .select("firstName lastName empId punchId shiftId")
+      .populate("shiftId", "startTime")
+      .lean();
+
+    let faculties;
+    let totalCount = 0;
+
+    if (hasPagination) {
+      [faculties, totalCount] = await Promise.all([
+        facultyQuery.skip(skip).limit(limit),
+        Faculty.countDocuments({ isActive: true }),
+      ]);
+    } else {
+      faculties = await facultyQuery;
+      totalCount = faculties.length;
+    }
+
+    const facultyIds = faculties.map((f) => f._id);
+
+    const attendances = facultyIds.length
+      ? await Attendance.find({
+          facultyId: { $in: facultyIds },
+          attendanceDate: {
+            $gte: startDate,
+            $lte: endDate,
+          },
+          inTime: { $ne: null },
+        })
+          .select("facultyId inTime")
+          .lean()
+      : [];
 
     const attendanceMap = {};
     attendances.forEach(att => {
@@ -1043,11 +1213,25 @@ exports.getMonthlyLateMinutes = async (req, res) => {
       };
     });
 
-    return res.status(200).json({
+    const responsePayload = {
       success: true,
-      totalFacultyCount: result.length,
+      totalFacultyCount: totalCount,
       data: result,
-    });
+    };
+
+    if (hasPagination) {
+      const totalPages = Math.ceil(totalCount / limit);
+      responsePayload.pagination = {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      };
+    }
+
+    return res.status(200).json(responsePayload);
   } catch (error) {
     console.error(error);
     return res.status(500).json({

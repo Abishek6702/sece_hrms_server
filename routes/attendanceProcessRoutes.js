@@ -1,11 +1,23 @@
 const express = require("express");
 const router = express.Router();
+const protect = require("../middleware/protect");
+
+const adminOnly = (req, res, next) => {
+  if (req.user?.role !== "admin") {
+    return res.status(403).json({
+      success: false,
+      message: "Access denied. Admin only.",
+    });
+  }
+  next();
+};
+
 const Attendance = require("../models/attendance");
 const { processAttendance } = require("../services/attendanceProcessor");
 const { reprocessAttendance } = require("../services/reprocessAttendance");
 const {processSingleFacultyAttendance} = require("../services/processSingleFacultyAttendance")
 
-router.get("/process-today", async (req, res) => {
+router.get("/process-today", protect, adminOnly, async (req, res) => {
   try {
     console.log("Attendance processing started...");
 
@@ -27,7 +39,7 @@ router.get("/process-today", async (req, res) => {
   }
 });
 
-router.post("/reprocess", async (req, res) => {
+router.post("/reprocess", protect, adminOnly, async (req, res) => {
   try {
     const { date } = req.body;
 
@@ -54,7 +66,7 @@ router.post("/reprocess", async (req, res) => {
   }
 });
 
-router.get("/process-past", async (req, res) => {
+router.get("/process-past", protect, adminOnly, async (req, res) => {
   try {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -100,7 +112,7 @@ router.get("/process-past", async (req, res) => {
   }
 });
 
-router.get("/test-single", async (req, res) => {
+router.get("/test-single", protect, adminOnly, async (req, res) => {
   // mention the acrtual attendacne date to crct
   await processSingleFacultyAttendance("6a450b55d23d4589762e606f", "2026-07-02"); 
 
