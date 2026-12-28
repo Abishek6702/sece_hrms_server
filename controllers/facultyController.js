@@ -17,6 +17,41 @@ const {
 } = require("../services/permissionBalanceService");
 const generatePunchId = require("../utils/generatePunchId");
 
+const REPORTING_TO_SELECT =
+  "salutation firstName lastName email phone designation department";
+
+const CELEBRATIONS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+let celebrationsCache = { dateKey: null, expiresAt: 0, payload: null };
+
+const buildFacultyFilter = (query = {}) => {
+  const filter = {};
+  if (query.department) filter.department = query.department;
+  if (query.employeeCategory) filter.employeeCategory = query.employeeCategory;
+  if (query.isActive !== undefined) {
+    filter.isActive = query.isActive === "true" || query.isActive === true;
+  }
+  if (query.search) {
+    const q = String(query.search).trim();
+    if (q) {
+      filter.$or = [
+        { empId: { $regex: q, $options: "i" } },
+        { firstName: { $regex: q, $options: "i" } },
+        { lastName: { $regex: q, $options: "i" } },
+        { email: { $regex: q, $options: "i" } },
+      ];
+    }
+  }
+  return filter;
+};
+
+const parsePagination = (query = {}) => {
+  const hasPagination =
+    query.page !== undefined || query.limit !== undefined;
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 20));
+  return { hasPagination, page, limit, skip: (page - 1) * limit };
+};
+
 // ================= IMPORT EXCEL =================
 const XLSX = require("xlsx");
 
@@ -81,10 +116,38 @@ exports.importExcelFaculty = async (req, res) => {
     const created = [];
     const failed = [];
 
+    // Pre-load shifts, existing faculty identifiers, and referenced managers to avoid N+1 queries
+    const allShifts = await Shift.find().select("_id shiftName").lean();
+    const shiftMap = new Map(allShifts.map((s) => [s.shiftName, s]));
+
+    const existingFaculties = await Faculty.find()
+      .select("empId email organizationEmail phone")
+      .lean();
+    const existingEmpIds = new Set(existingFaculties.map((f) => f.empId).filter(Boolean));
+    const existingEmails = new Set(
+      existingFaculties.map((f) => f.email?.toLowerCase()).filter(Boolean),
+    );
+    const existingOrgEmails = new Set(
+      existingFaculties.map((f) => f.organizationEmail?.toLowerCase()).filter(Boolean),
+    );
+    const existingPhones = new Set(existingFaculties.map((f) => f.phone).filter(Boolean));
+
+    const managerIds = [
+      ...new Set(
+        faculties
+          .map((d) => d.reportingTo)
+          .filter((id) => id && mongoose.Types.ObjectId.isValid(id)),
+      ),
+    ];
+    const managers = managerIds.length
+      ? await Faculty.find({ _id: { $in: managerIds } })
+          .select("_id empId firstName lastName")
+          .lean()
+      : [];
+    const managerMap = new Map(managers.map((m) => [m._id.toString(), m]));
+
     for (let data of faculties) {
-      const shift = await Shift.findOne({
-        shiftName: data.shiftName,
-      });
+      const shift = shiftMap.get(data.shiftName);
 
       if (!shift) {
         failed.push({
@@ -99,7 +162,7 @@ exports.importExcelFaculty = async (req, res) => {
       let reportingTo = undefined;
 
       if (data.reportingTo) {
-        const manager = await Faculty.findById(data.reportingTo);
+        const manager = managerMap.get(String(data.reportingTo));
 
         if (!manager) {
           failed.push({
@@ -159,14 +222,11 @@ exports.importExcelFaculty = async (req, res) => {
         reportingTo,
       };
 
-      const exists = await Faculty.findOne({
-        $or: [
-          { empId: facultyData.empId },
-          { email: facultyData.email },
-          { organizationEmail: facultyData.organizationEmail },
-          { phone: facultyData.phone },
-        ],
-      });
+      const exists =
+        existingEmpIds.has(facultyData.empId) ||
+        existingEmails.has(facultyData.email?.toLowerCase()) ||
+        existingOrgEmails.has(facultyData.organizationEmail?.toLowerCase()) ||
+        existingPhones.has(facultyData.phone);
 
       if (exists) {
         failed.push({
@@ -179,9 +239,15 @@ exports.importExcelFaculty = async (req, res) => {
       }
 
       const faculty = await Faculty.create(facultyData);
+      existingEmpIds.add(faculty.empId);
+      if (faculty.email) existingEmails.add(faculty.email.toLowerCase());
+      if (faculty.organizationEmail) existingOrgEmails.add(faculty.organizationEmail.toLowerCase());
+      if (faculty.phone) existingPhones.add(faculty.phone);
 
-      await createLeaveBalances(faculty._id);
-      await createPermissionBalanceForFaculty(faculty._id);
+      await Promise.all([
+        createLeaveBalances(faculty._id),
+        createPermissionBalanceForFaculty(faculty._id),
+      ]);
 
       const password = "Sece@123";
       const hashed = await bcrypt.hash(password, 10);
@@ -254,8 +320,10 @@ exports.addIndividualFaculty = async (req, res) => {
       punchId,
     });
 
-    await createLeaveBalances(faculty._id);
-    await createPermissionBalanceForFaculty(faculty._id);
+    await Promise.all([
+      createLeaveBalances(faculty._id),
+      createPermissionBalanceForFaculty(faculty._id),
+    ]);
 
     const hashedPassword = await bcrypt.hash("Sece@123", 10);
 
@@ -307,23 +375,77 @@ exports.addIndividualFaculty = async (req, res) => {
 // ================= GET ALL =================
 exports.getFaculties = async (req, res) => {
   try {
-    const faculties = await Faculty.find()
+    const filter = buildFacultyFilter(req.query);
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+
+    const baseQuery = Faculty.find(filter)
       .populate("shiftId")
-      .populate("reportingTo.facultyId")
+      .populate("reportingTo.facultyId", REPORTING_TO_SELECT)
       .select("-documents -identityDetails -bankDetails")
-      .sort({ createdAt: -1 });
-    res.status(200).json(faculties);
+      .sort({ createdAt: -1 })
+      .lean();
+
+    if (!hasPagination) {
+      const faculties = await baseQuery;
+      return res.status(200).json(faculties);
+    }
+
+    const [faculties, totalCount] = await Promise.all([
+      baseQuery.skip(skip).limit(limit),
+      Faculty.countDocuments(filter),
+    ]);
+    const totalPages = Math.ceil(totalCount / limit);
+
+    return res.status(200).json({
+      success: true,
+      data: faculties,
+      pagination: {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
 };
 exports.getFacultiesAdminView = async (req, res) => {
   try {
-    const faculties = await Faculty.find()
+    const filter = buildFacultyFilter(req.query);
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+
+    const baseQuery = Faculty.find(filter)
       .populate("shiftId")
-      .populate("reportingTo.facultyId")
-      .sort({ createdAt: -1 });
-    res.status(200).json(faculties);
+      .populate("reportingTo.facultyId", REPORTING_TO_SELECT)
+      .sort({ createdAt: -1 })
+      .lean();
+
+    if (!hasPagination) {
+      const faculties = await baseQuery;
+      return res.status(200).json(faculties);
+    }
+
+    const [faculties, totalCount] = await Promise.all([
+      baseQuery.skip(skip).limit(limit),
+      Faculty.countDocuments(filter),
+    ]);
+    const totalPages = Math.ceil(totalCount / limit);
+
+    return res.status(200).json({
+      success: true,
+      data: faculties,
+      pagination: {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -337,7 +459,8 @@ exports.getFacultyId = async (req, res) => {
     const faculty = await Faculty.findById(id)
       .select("-documents -identityDetails -bankDetails")
       .populate("shiftId")
-      .populate("reportingTo.facultyId");
+      .populate("reportingTo.facultyId", REPORTING_TO_SELECT)
+      .lean();
 
     if (!faculty) {
       return res.status(404).json({ message: "Faculty not found" });
@@ -357,7 +480,8 @@ exports.getAdminFacultyId = async (req, res) => {
 
     const faculty = await Faculty.findById(id)
       .populate("shiftId")
-      .populate("reportingTo.facultyId");
+      .populate("reportingTo.facultyId", REPORTING_TO_SELECT)
+      .lean();
 
     if (!faculty) {
       return res.status(404).json({ message: "Faculty not found" });
@@ -378,7 +502,7 @@ exports.editFaculty = async (req, res) => {
     const faculty = await Faculty.findByIdAndUpdate(id, data, {
       new: true,
       runValidators: true,
-    });
+    }).lean();
 
     if (!faculty) {
       return res.status(404).json({ message: "Faculty not found" });
@@ -394,7 +518,9 @@ exports.editFaculty = async (req, res) => {
         phone: faculty.phone,
         department: faculty.department,
       },
-    );
+    ).lean();
+
+    celebrationsCache = { dateKey: null, expiresAt: 0, payload: null };
 
     res.status(200).json({
       message: "Faculty updated successfully",
@@ -413,7 +539,9 @@ exports.requestSecureData = async (req, res) => {
     const { password } = req.body;
 
     // Find the user linked to this faculty
-    const user = await User.findOne({ facultyId: id });
+    const user = await User.findOne({ facultyId: id })
+      .select("_id email password")
+      .lean();
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
@@ -426,9 +554,11 @@ exports.requestSecureData = async (req, res) => {
 
     // Generate OTP (valid 5 minutes)
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    user.loginOtp = otp;
-    user.loginOtpExpiry = new Date(Date.now() + 5 * 60 * 1000);
-    await user.save();
+    const loginOtpExpiry = new Date(Date.now() + 5 * 60 * 1000);
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { loginOtp: otp, loginOtpExpiry } },
+    );
 
     // Send OTP via email
     await sendMail(
@@ -453,7 +583,9 @@ exports.verifySecureData = async (req, res) => {
     const { id } = req.params; // faculty ID
     const { otp } = req.body;
 
-    const user = await User.findOne({ facultyId: id });
+    const user = await User.findOne({ facultyId: id })
+      .select("_id loginOtp loginOtpExpiry")
+      .lean();
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
@@ -468,16 +600,16 @@ exports.verifySecureData = async (req, res) => {
       return res.status(400).json({ message: "Invalid or expired OTP" });
     }
 
-    // OTP is valid – clear it
-    user.loginOtp = undefined;
-    user.loginOtpExpiry = undefined;
-    await user.save();
-
-    // Fetch sensitive faculty data (including previously excluded fields)
-    const faculty = await Faculty.findById(id)
-      .select("identityDetails bankDetails documents")
-      .populate("shiftId")
-      .populate("reportingTo.facultyId");
+    // OTP is valid – clear it and fetch secure faculty fields in parallel
+    const [, faculty] = await Promise.all([
+      User.updateOne(
+        { _id: user._id },
+        { $unset: { loginOtp: 1, loginOtpExpiry: 1 } },
+      ),
+      Faculty.findById(id)
+        .select("identityDetails bankDetails documents")
+        .lean(),
+    ]);
 
     if (!faculty) {
       return res.status(404).json({ message: "Faculty not found" });
@@ -524,11 +656,12 @@ exports.resignFaculty = async (req, res) => {
       id,
       { isActive: false, resignationReason: reason, resignationDate },
       { new: true },
-    );
+    ).lean();
     if (!faculty) {
       return res.status(404).json({ message: "Faculty not found" });
     }
-    await User.findOneAndUpdate({ facultyId: id }, { hasAccess: false });
+    await User.updateOne({ facultyId: id }, { $set: { hasAccess: false } });
+    celebrationsCache = { dateKey: null, expiresAt: 0, payload: null };
     res.status(200).json({ message: "Faculty resignation processed", faculty });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -625,10 +758,13 @@ exports.uploadDocuments = async (req, res) => {
       "aadharCard",
     ];
 
+    const destroyPromises = [];
     for (const field of singleFields) {
       if (req.files[field]?.length) {
         if (faculty.documents[field]?.publicId) {
-          await cloudinary.uploader.destroy(faculty.documents[field].publicId);
+          destroyPromises.push(
+            cloudinary.uploader.destroy(faculty.documents[field].publicId),
+          );
         }
 
         faculty.documents[field] = {
@@ -636,6 +772,9 @@ exports.uploadDocuments = async (req, res) => {
           publicId: req.files[field][0].filename,
         };
       }
+    }
+    if (destroyPromises.length) {
+      await Promise.all(destroyPromises);
     }
 
     // Multiple documents
@@ -762,7 +901,8 @@ exports.searchFaculty = async (req, res) => {
       .select(
         "_id empId firstName lastName designation department profileImage",
       )
-      .limit(10);
+      .limit(10)
+      .lean();
 
     const result = faculties.map((faculty) => ({
       facultyId: faculty._id,
@@ -857,7 +997,8 @@ exports.searchFacultyForAvailability = async (req, res) => {
       .select(
         "_id empId salutation firstName lastName organizationEmail phone designation department profileImage",
       )
-      .limit(10);
+      .limit(10)
+      .lean();
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -952,6 +1093,15 @@ exports.getUpcomingCelebrations = async (req, res) => {
 
     today.setHours(0, 0, 0, 0);
 
+    const todayKey = formatLocalDate(today);
+    if (
+      celebrationsCache.payload &&
+      celebrationsCache.dateKey === todayKey &&
+      Date.now() < celebrationsCache.expiresAt
+    ) {
+      return res.status(200).json(celebrationsCache.payload);
+    }
+
     const endDate = new Date(today);
 
     endDate.setDate(endDate.getDate() + 6);
@@ -1045,12 +1195,19 @@ exports.getUpcomingCelebrations = async (req, res) => {
   
     celebrations.sort((a, b) => new Date(a.date) - new Date(b.date));
 
-  
-    return res.status(200).json({
+    const payload = {
       success: true,
       count: celebrations.length,
       data: celebrations,
-    });
+    };
+
+    celebrationsCache = {
+      dateKey: todayKey,
+      expiresAt: Date.now() + CELEBRATIONS_CACHE_TTL_MS,
+      payload,
+    };
+
+    return res.status(200).json(payload);
   } catch (error) {
     console.error("Error getting upcoming celebrations:", error);
 
