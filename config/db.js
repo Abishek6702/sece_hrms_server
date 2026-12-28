@@ -17,6 +17,16 @@ const connectDB = async()=>{
             socketTimeoutMS: 45000,
         }); // MongoDB connection string from env file
         console.log('MongoDB Connected Sucessfully');
+
+        if (process.env.ENABLE_MONGO_PROFILER !== 'false') {
+            const slowms = Number(process.env.MONGO_SLOW_MS) || 100;
+            try {
+                await mongoose.connection.db.command({ profile: 1, slowms });
+                console.log(`MongoDB Slow-Query Profiler enabled (slowms: ${slowms})`);
+            } catch (profErr) {
+                console.warn('MongoDB Slow-Query Profiler skipped:', profErr.message);
+            }
+        }
     } catch (error){
         console.error('MongoDb Connection Failed :', error.message || error);
         process.exit(1);
