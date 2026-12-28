@@ -106,14 +106,55 @@ exports.importPayrollExcel = async (req, res) => {
   }
 };
 
+const PAYROLL_FACULTY_SELECT =
+  "salutation empId firstName lastName department designation";
+
+const parsePagination = (query = {}) => {
+  const hasPagination =
+    query.page !== undefined || query.limit !== undefined;
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 20));
+  return { hasPagination, page, limit, skip: (page - 1) * limit };
+};
+
 exports.getAllPayroll = async (req, res) => {
   try {
-    const payrolls = await Payroll.find()
-      .populate("facultyId", "empId firstName lastName department designation")
+    const { payrollMonth, payrollYear, status } = req.query;
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+    const filter = {};
+    if (payrollMonth) filter.payrollMonth = Number(payrollMonth);
+    if (payrollYear) filter.payrollYear = Number(payrollYear);
+    if (status) filter.status = status;
+
+    const baseQuery = Payroll.find(filter)
+      .populate("facultyId", PAYROLL_FACULTY_SELECT)
       .sort({ payrollYear: -1, payrollMonth: -1 })
       .lean();
-    
-    res.status(200).json({ success: true, count: payrolls.length, data: payrolls });
+
+    if (!hasPagination) {
+      const payrolls = await baseQuery;
+      return res.status(200).json({ success: true, count: payrolls.length, data: payrolls });
+    }
+
+    const [payrolls, totalCount] = await Promise.all([
+      baseQuery.skip(skip).limit(limit),
+      Payroll.countDocuments(filter),
+    ]);
+    const totalPages = Math.ceil(totalCount / limit);
+
+    res.status(200).json({
+      success: true,
+      count: payrolls.length,
+      data: payrolls,
+      pagination: {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -159,7 +200,7 @@ exports.getPayrollByFacultyId = async (req, res) => {
     }
 
     const payrolls = await Payroll.find(query)
-    .populate("facultyId")
+      .populate("facultyId", PAYROLL_FACULTY_SELECT)
       .sort({ payrollYear: -1, payrollMonth: -1 })
       .lean();
     

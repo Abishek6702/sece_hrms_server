@@ -5,6 +5,14 @@ const AttendanceRegularization = require("../models/AttendanceRegularization");
 const Attendance = require("../models/attendance");
 const Shift = require("../models/shift");
 
+const parsePagination = (query = {}) => {
+  const hasPagination =
+    query.page !== undefined || query.limit !== undefined;
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 20));
+  return { hasPagination, page, limit, skip: (page - 1) * limit };
+};
+
 exports.getFacultyDesignationSummary = async (req, res) => {
   try {
     const { department } = req.query;
@@ -162,53 +170,47 @@ exports.getAttendanceDashboardSummary = async (req, res) => {
 
     tomorrow.setDate(tomorrow.getDate() + 1);
 
-    const activeFacultyIds = await Faculty.find(
-      {
+    const [activeFaculties, shifts] = await Promise.all([
+      Faculty.find({
         employmentStatus: true,
         isActive: true,
-      },
-      { _id: 1 },
-    ).distinct("_id");
+      })
+        .select("_id shiftId")
+        .lean(),
+      Shift.find().select("_id startTime graceTime").lean(),
+    ]);
 
+    const shiftMap = new Map(shifts.map((s) => [s._id.toString(), s]));
+    const facultyShiftMap = new Map(
+      activeFaculties.map((f) => [
+        f._id.toString(),
+        f.shiftId ? shiftMap.get(f.shiftId.toString()) : null,
+      ]),
+    );
+    const activeFacultyIds = activeFaculties.map((f) => f._id);
     const totalStaff = activeFacultyIds.length;
 
-    const checkedInToday = await Attendance.countDocuments({
-      facultyId: {
-        $in: activeFacultyIds,
-      },
-      attendanceDate: {
-        $gte: today,
-        $lt: tomorrow,
-      },
-      inTime: {
-        $ne: null,
-      },
-    });
+    const todayAttendances = activeFacultyIds.length
+      ? await Attendance.find({
+          facultyId: {
+            $in: activeFacultyIds,
+          },
+          attendanceDate: {
+            $gte: today,
+            $lt: tomorrow,
+          },
+          inTime: {
+            $ne: null,
+          },
+        })
+          .select("facultyId inTime")
+          .lean()
+      : [];
 
-    const todayAttendances = await Attendance.find({
-      facultyId: {
-        $in: activeFacultyIds,
-      },
-      attendanceDate: {
-        $gte: today,
-        $lt: tomorrow,
-      },
-      inTime: {
-        $ne: null,
-      },
-    })
-      .populate({
-        path: "facultyId",
-        select: "shiftId",
-        populate: {
-          path: "shiftId",
-          select: "startTime graceTime",
-        },
-      })
-      .lean();
+    const checkedInToday = todayAttendances.length;
 
     const lateCheckedIn = todayAttendances.filter((attendance) => {
-      const shift = attendance.facultyId?.shiftId;
+      const shift = facultyShiftMap.get(attendance.facultyId?.toString());
 
       if (!shift?.startTime || !attendance.inTime) {
         return false;
@@ -257,7 +259,8 @@ exports.getRecentFaculty = async (req, res) => {
       .limit(7)
       .select(
         "empId salutation firstName lastName designation department organizationEmail phone createdAt"
-      );
+      )
+      .lean();
 
     res.status(200).json({
       success: true,
@@ -318,9 +321,10 @@ exports.getAttendanceList = async (req, res) => {
       facultyFilter.employeeCategory = employeeCategory;
     }
 
+    const { hasPagination, page, limit, skip } = parsePagination(req.query);
+
     if (shiftName) {
-      const Shift = require("../models/shift");
-      const shift = await Shift.findOne({ shiftName });
+      const shift = await Shift.findOne({ shiftName }).select("_id").lean();
       if (shift) {
         facultyFilter.shiftId = shift._id;
       }
@@ -407,10 +411,15 @@ exports.getAttendanceList = async (req, res) => {
         profileImage: emp.profileImage || null,
       }));
 
-      return res.status(200).json({
+      const totalCount = formattedEmployees.length;
+      const paginatedEmployees = hasPagination
+        ? formattedEmployees.slice(skip, skip + limit)
+        : formattedEmployees;
+
+      const responsePayload = {
         success: true,
-        totalRecords: formattedEmployees.length,
-        count: formattedEmployees.length,
+        totalRecords: totalCount,
+        count: paginatedEmployees.length,
         filters: {
           search: search || null,
           department: department || null,
@@ -420,8 +429,22 @@ exports.getAttendanceList = async (req, res) => {
           status: status || null,
           shiftName: shiftName || null,
         },
-        attendance: formattedEmployees,
-      });
+        attendance: paginatedEmployees,
+      };
+
+      if (hasPagination) {
+        const totalPages = Math.ceil(totalCount / limit);
+        responsePayload.pagination = {
+          totalCount,
+          totalPages,
+          currentPage: page,
+          limit,
+          hasNextPage: page < totalPages,
+          hasPrevPage: page > 1,
+        };
+      }
+
+      return res.status(200).json(responsePayload);
     }
 
     // =============================
@@ -464,6 +487,9 @@ exports.getAttendanceList = async (req, res) => {
     // =============================
 
     let attendance = await Attendance.find(attendanceFilter)
+      .select(
+        "facultyId attendanceDate inTime outTime workingMinutes status isOverridden regularization",
+      )
       .populate({
         path: "facultyId",
         select:
@@ -572,10 +598,15 @@ exports.getAttendanceList = async (req, res) => {
 
     // console.log(`Total Records after Late Filter: ${formattedAttendance.length}`);
 
-    return res.status(200).json({
+    const totalCount = formattedAttendance.length;
+    const paginatedAttendance = hasPagination
+      ? formattedAttendance.slice(skip, skip + limit)
+      : formattedAttendance;
+
+    const responsePayload = {
       success: true,
-      totalRecords: formattedAttendance.length,
-      count: formattedAttendance.length,
+      totalRecords: totalCount,
+      count: paginatedAttendance.length,
       filters: {
         search: search || null,
         department: department || null,
@@ -585,8 +616,22 @@ exports.getAttendanceList = async (req, res) => {
         status: status || null,
         shiftName: shiftName || null,
       },
-      attendance: formattedAttendance,
-    });
+      attendance: paginatedAttendance,
+    };
+
+    if (hasPagination) {
+      const totalPages = Math.ceil(totalCount / limit);
+      responsePayload.pagination = {
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      };
+    }
+
+    return res.status(200).json(responsePayload);
   } catch (error) {
     console.error("Error in getAttendanceList:", error);
     return res.status(500).json({
