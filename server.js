@@ -1,5 +1,6 @@
 const dotenv = require("dotenv");
 const express = require("express");
+const compression = require("compression");
 const cors = require("cors");
 const helmet = require("helmet");
 const hpp = require("hpp");
@@ -39,6 +40,7 @@ dotenv.config();
 const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
+app.use(compression());
 app.use(
   helmet({
     contentSecurityPolicy: {

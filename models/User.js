@@ -91,4 +91,9 @@ const userSchema = new mongoose.Schema(
   },
 );
 
+userSchema.index({
+  role: 1,
+  department: 1,
+});
+
 module.exports = mongoose.model("User", userSchema);

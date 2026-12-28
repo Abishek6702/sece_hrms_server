@@ -154,5 +154,10 @@ attendanceSchema.index(
     unique: true,
   },
 );
+attendanceSchema.index({
+  attendanceDate: 1,
+  inTime: 1,
+  status: 1,
+});
 module.exports =
   mongoose.models.Attendance || mongoose.model("Attendance", attendanceSchema);

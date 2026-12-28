@@ -163,6 +163,14 @@ leaveApplicationSchema.index({
 leaveApplicationSchema.index({
   currentApprovalLevel: 1,
   status: 1,
+  createdAt: -1,
+});
+
+leaveApplicationSchema.index({
+  facultyId: 1,
+  status: 1,
+  fromDate: 1,
+  toDate: 1,
 });
 
 module.exports =

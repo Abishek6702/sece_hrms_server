@@ -115,4 +115,10 @@ compOffRequestSchema.index({
   status: 1,
 });
 
+compOffRequestSchema.index({
+  currentApprovalLevel: 1,
+  status: 1,
+  createdAt: -1,
+});
+
 module.exports = mongoose.model("CompOffRequest", compOffRequestSchema);

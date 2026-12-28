@@ -51,5 +51,10 @@ leaveBalanceSchema.index(
   }
 );
 
+leaveBalanceSchema.index({
+  academicYear: 1,
+  leaveTypeId: 1,
+});
+
 module.exports =
   mongoose.models.LeaveBalance || mongoose.model("LeaveBalance", leaveBalanceSchema);

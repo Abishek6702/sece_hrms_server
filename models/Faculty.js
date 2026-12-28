@@ -270,5 +270,13 @@ const facultySchema = new mongoose.Schema(
   },
 );
 
+facultySchema.index({
+  isActive: 1,
+  employmentStatus: 1,
+  department: 1,
+  employeeCategory: 1,
+});
+facultySchema.index({ createdAt: -1 });
+
 module.exports =
   mongoose.models.Faculty || mongoose.model("Faculty", facultySchema);

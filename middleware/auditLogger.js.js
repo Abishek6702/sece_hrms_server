@@ -1,5 +1,7 @@
 const AuditLog = require("../models/AuditLog");
 
+const SLOW_REQUEST_THRESHOLD_MS = 300;
+
 const auditLogger = (req, res, next) => {
   const start = Date.now();
 
@@ -10,6 +12,17 @@ const auditLogger = (req, res, next) => {
 
       // Ignore preflight requests
       if (req.method === "OPTIONS") return;
+
+      const responseTime = Date.now() - start;
+
+      if (responseTime > SLOW_REQUEST_THRESHOLD_MS) {
+        console.warn(
+          `[SLOW API] ${req.method} ${req.originalUrl} ${res.statusCode} - ${responseTime}ms`,
+        );
+      }
+
+      // Skip DB audit writes on read-only GET/HEAD requests to reduce write IOPS
+      if (req.method === "GET" || req.method === "HEAD") return;
 
       // Ignore Audit Log APIs (when you create them later)
       if (req.originalUrl.startsWith("/api/audit-log")) return;
@@ -39,7 +52,7 @@ const auditLogger = (req, res, next) => {
 
         userAgent: req.get("User-Agent"),
 
-        responseTime: Date.now() - start,
+        responseTime,
       });
     } catch (err) {
       console.error("Audit Log Error:", err.message);

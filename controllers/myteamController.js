@@ -8,33 +8,43 @@ exports.getMyTeam = async (req, res) => {
     if (req.user.role !== "hod") return res.status(403).json({ success: false, message: "Forbidden" });
 
     const dept = req.user.department;
-    const faculties = await Faculty.find({ department: dept }).select(
-      "firstName lastName empId designation employeeCategory profileImage"
-    );
+    const faculties = await Faculty.find({ department: dept })
+      .select("firstName lastName empId designation employeeCategory profileImage")
+      .lean();
 
     const start = new Date();
     start.setHours(0, 0, 0, 0);
     const end = new Date();
     end.setHours(23, 59, 59, 999);
 
-    const results = await Promise.all(
-      faculties.map(async (f) => {
-        const att = await Attendance.findOne({
-          facultyId: f._id,
+    const facultyIds = faculties.map((f) => f._id);
+    const attendances = facultyIds.length
+      ? await Attendance.find({
+          facultyId: { $in: facultyIds },
           attendanceDate: { $gte: start, $lte: end },
-        }).sort({ createdAt: -1 });
+        })
+          .select("facultyId status createdAt")
+          .sort({ createdAt: -1 })
+          .lean()
+      : [];
 
-        return {
-          id: f._id,
-          name: `${f.firstName} ${f.lastName}`,
-          empId: f.empId,
-          designation: f.designation,
-          type: f.employeeCategory,
-          presence: att ? att.status : "Not Marked",
-          profileImage: f.profileImage || null,
-        };
-      }),
-    );
+    const attendanceByFaculty = new Map();
+    for (const att of attendances) {
+      const fId = att.facultyId.toString();
+      if (!attendanceByFaculty.has(fId)) {
+        attendanceByFaculty.set(fId, att.status);
+      }
+    }
+
+    const results = faculties.map((f) => ({
+      id: f._id,
+      name: `${f.firstName} ${f.lastName}`,
+      empId: f.empId,
+      designation: f.designation,
+      type: f.employeeCategory,
+      presence: attendanceByFaculty.get(f._id.toString()) || "Not Marked",
+      profileImage: f.profileImage || null,
+    }));
 
     return res.json({ success: true, data: results });
   } catch (error) {
